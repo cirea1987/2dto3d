@@ -1,0 +1,19 @@
+{
+  "name": "mechanical-cad-converter-frontend",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 0.0.0.0",
+    "build": "vue-tsc --noEmit && vite build"
+  },
+  "dependencies": {
+    "vue": "3.4.38"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-vue": "4.6.2",
+    "typescript": "5.3.3",
+    "vite": "4.5.3",
+    "vue-tsc": "1.8.27"
+  }
+}

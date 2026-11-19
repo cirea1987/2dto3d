@@ -1,0 +1,4 @@
+-r requirements.txt
+httpx==0.24.1
+h11==0.14.0
+pytest==7.4.4

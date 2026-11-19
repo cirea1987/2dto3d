@@ -1,0 +1,6 @@
+fastapi==0.103.2
+pydantic==1.10.13
+uvicorn[standard]==0.23.2
+ezdxf==1.1.4
+python-multipart==0.0.9
+cadquery==2.4.0
