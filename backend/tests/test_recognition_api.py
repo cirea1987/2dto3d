@@ -111,6 +111,27 @@ def test_drawing_build_is_blocked_until_ir_confirmed(tmp_path: Path, monkeypatch
     assert build.status_code == 201, build.text
     model_id = UUID(build.json()["model_id"])
     assert (tmp_path / "models" / f"{model_id}.step").is_file()
+    assert build.json()["source_drawing_id"] == drawing_id
+    assert build.json()["version"] == 1
+    assert len(build.json()["source_sha256"]) == 64
+
+    versions = client.get(f"/api/drawings/{drawing_id}/models")
+    assert versions.status_code == 200
+    assert [version["model_id"] for version in versions.json()] == [str(model_id)]
+
+    validation = client.get(build.json()["validation_url"])
+    assert validation.status_code == 200
+    assert validation.json()["status"] == "passed"
+
+    second_build = client.post(f"/api/drawings/{drawing_id}/build")
+    assert second_build.status_code == 201
+    assert second_build.json()["version"] == 2
+    assert second_build.json()["model_id"] != str(model_id)
+    assert (tmp_path / "models" / f"{second_build.json()['model_id']}.step").is_file()
+
+    versions = client.get(f"/api/drawings/{drawing_id}/models")
+    assert [version["version"] for version in versions.json()] == [2, 1]
+
     audit = (tmp_path / "audit.jsonl").read_text(encoding="utf-8")
     assert '"action": "ir_confirmed"' in audit
     assert '"action": "confirmed_model_built"' in audit

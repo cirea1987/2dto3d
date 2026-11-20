@@ -8,6 +8,8 @@
     "build": "vue-tsc --noEmit && vite build"
   },
   "dependencies": {
+    "@types/three": "^0.160.0",
+    "three": "^0.160.1",
     "vue": "3.4.38"
   },
   "devDependencies": {

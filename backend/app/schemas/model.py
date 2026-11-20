@@ -1,5 +1,6 @@
 import math
-from typing import Literal, Optional, Tuple, Union
+from datetime import datetime
+from typing import List, Literal, Optional, Tuple, Union
 
 from pydantic import BaseModel, Field, confloat, conint, conlist, root_validator
 
@@ -158,9 +159,43 @@ BuildPartRequest = Union[
 class ModelBuildResult(StrictModel):
     model_id: str
     part_type: Literal["flange", "stepped_shaft", "plate"]
+    version: int
+    source_drawing_id: Optional[str] = None
+    source_sha256: Optional[str] = None
     bounding_box_mm: Tuple[float, float, float]
     volume_mm3: float
+    validation_status: Literal["passed"]
+    created_at: datetime
+    detail_url: str
+    validation_url: str
     step_url: str
+    stl_url: str
+
+
+class ValidationCheck(StrictModel):
+    check_id: str
+    passed: bool
+    details: str
+
+
+class ModelValidationReport(StrictModel):
+    model_id: str
+    status: Literal["passed"]
+    checks: List[ValidationCheck]
+    limitations: List[str]
+
+
+class ModelVersionRecord(StrictModel):
+    model_id: str
+    version: int
+    source_drawing_id: Optional[str] = None
+    source_sha256: Optional[str] = None
+    part_type: Literal["flange", "stepped_shaft", "plate"]
+    build_request: BuildPartRequest
+    created_at: datetime
+    bounding_box_mm: Tuple[float, float, float]
+    volume_mm3: float
+    validation_report: ModelValidationReport
 
 
 def _orientation(start, end, point):

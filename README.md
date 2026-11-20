@@ -50,7 +50,7 @@ From `backend` with the virtual environment activated:
 python -m pytest
 ```
 
-The API accepts DXF files up to 10 MB. Uploads are stored under `backend/data/drawings` during local runs. The MVP does not yet include DWG conversion, authentication, AI recognition, or CAD generation directly from uploaded drawings.
+The API accepts DXF files up to 10 MB. Uploads are stored under `backend/data/drawings` during local runs. The MVP does not yet include DWG conversion or authentication. Recognition can run without an AI provider and will then leave the drawing for manual review.
 
 ## Parameterized CAD build API
 
@@ -74,4 +74,10 @@ The response includes the model's bounding box and volume plus a `step_url`; fet
 
 For a stepped shaft, provide an ordered `parameters.segments` array of `{ "diameter_mm": number, "length_mm": number }`. For a plate, provide an ordered, closed-by-implication `parameters.outline_mm` polygon, `thickness_mm`, and optional through-holes with `x_mm`, `y_mm`, and `diameter_mm`.
 
-This is a deterministic geometry MVP, not drawing-to-CAD recognition. It does not infer missing dimensions or claim machining readiness. Model files are stored under `backend/data/models` locally or in the Docker data volume.
+When a DXF has been uploaded, `POST /api/drawings/{id}/recognize` extracts drawing units and dimension entities into a reviewable IR. Optional AI recognition uses an OpenAI-compatible chat-completions endpoint configured with `AI_API_BASE_URL`, `AI_MODEL`, and optionally `AI_API_KEY`; without these settings no drawing data is sent to an AI service. `POST /api/drawings/{id}/confirm` requires explicit review acknowledgement and `POST /api/drawings/{id}/build` refuses to run until confirmation. Every drawing-derived model version records the source drawing ID and SHA-256.
+
+Generated models are checked for valid B-Rep topology, exactly one solid, positive volume, parameter-derived bounding-box and analytical-volume consistency, through-hole axis/diameter/depth consistency, STEP export/import dimension and volume consistency, and a non-empty binary STL mesh. Retrieve a JSON validation report at `GET /api/models/{id}/validation`, model details at `GET /api/models/{id}`, and STL preview at `GET /api/models/{id}/stl`. List immutable drawing-derived versions with `GET /api/drawings/{id}/models`. Version metadata is stored in a local SQLite database under `backend/data/models`.
+
+These are geometric consistency checks, not machining, material, tolerance, or safety approval. Recognition candidates still require a human to check the original drawing and all model parameters. The implementation does not infer a production-ready model from arbitrary drawings.
+
+The web app shows the generated STL with orbit/zoom controls and provides STEP/STL downloads. Each build creates a new immutable version; drawing-linked versions keep the source drawing ID and SHA-256 so source changes can be detected.

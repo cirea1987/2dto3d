@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, defineAsyncComponent, ref } from 'vue'
 
 interface DrawingResult {
   drawing_id: string
@@ -13,12 +13,24 @@ interface DrawingResult {
 interface ModelBuildResult {
   model_id: string
   part_type: string
+  version: number
+  source_drawing_id: string | null
+  source_sha256: string | null
   bounding_box_mm: [number, number, number]
   volume_mm3: number
+  validation_status: 'passed'
+  created_at: string
+  detail_url: string
+  validation_url: string
   step_url: string
+  stl_url: string
 }
 
 type PartType = 'flange' | 'stepped_shaft' | 'plate'
+
+const ModelViewer3D = defineAsyncComponent(
+  () => import('./components/ModelViewer3D.vue'),
+)
 
 interface ModelRequest {
   part_type: PartType
@@ -71,6 +83,12 @@ const previewUrl = computed(() =>
 )
 const stepUrl = computed(() =>
   modelResult.value ? `${apiBase}${modelResult.value.step_url}` : '',
+)
+const stlUrl = computed(() =>
+  modelResult.value ? `${apiBase}${modelResult.value.stl_url}` : '',
+)
+const validationUrl = computed(() =>
+  modelResult.value ? `${apiBase}${modelResult.value.validation_url}` : '',
 )
 const boundingBoxText = computed(() =>
   modelResult.value
@@ -413,11 +431,16 @@ async function buildModel() {
       </div>
       <div v-if="modelResult" class="model-success">
         <div>
-          <strong>STEP 已生成并通过回读校验</strong>
+          <strong>模型版本 v{{ modelResult.version }} 已生成并通过校验</strong>
           <p>包围盒 {{ boundingBoxText }} mm · 体积 {{ modelResult.volume_mm3.toFixed(2) }} mm³</p>
         </div>
-        <a :href="stepUrl">下载 STEP</a>
+        <div class="model-links">
+          <a :href="validationUrl" target="_blank" rel="noopener noreferrer">校验报告</a>
+          <a :href="stlUrl" download>下载 STL</a>
+          <a :href="stepUrl" download>下载 STEP</a>
+        </div>
       </div>
+      <ModelViewer3D v-if="modelResult" :key="modelResult.model_id" :url="stlUrl" />
     </section>
 
     <section v-if="result" class="results-grid">

@@ -1,7 +1,7 @@
 import os
 from pathlib import Path
 from datetime import datetime, timezone
-from typing import Dict
+from typing import Dict, List, Optional
 from uuid import UUID, uuid4
 
 import ezdxf
@@ -9,9 +9,14 @@ from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
 
-from app.cad.service import CADBuildError, build_and_export
+from app.cad.service import CADBuildArtifact, CADBuildError, build_and_export
 from app.schemas.drawing import DrawingUploadResult
-from app.schemas.model import BuildPartRequest, ModelBuildResult
+from app.schemas.model import (
+    BuildPartRequest,
+    ModelBuildResult,
+    ModelValidationReport,
+    ModelVersionRecord,
+)
 from app.schemas.recognition import (
     ConfirmDrawingRequest,
     DrawingIR,
@@ -19,6 +24,7 @@ from app.schemas.recognition import (
 )
 from app.services.drawing_ir_store import append_audit_event, load_ir, save_ir
 from app.services.dxf_service import parse_dxf
+from app.services.model_registry import get_model, list_drawing_models, register_model
 from app.services.recognition_service import (
     RecognitionError,
     recognize_drawing,
@@ -195,43 +201,77 @@ def build_confirmed_drawing(drawing_id: UUID) -> ModelBuildResult:
 
     model_id = uuid4()
     try:
-        bounding_box, volume = build_and_export(ir.model_request, MODELS_DIR, model_id)
+        artifact = build_and_export(ir.model_request, MODELS_DIR, model_id)
     except CADBuildError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
 
+    validation_report = _validation_report(model_id, artifact.checks)
+    record = _register_model_or_cleanup(
+        MODELS_DIR,
+        model_id,
+        drawing_id,
+        ir.source_sha256,
+        ir.model_request,
+        artifact,
+        validation_report,
+    )
     append_audit_event(
         DRAWINGS_DIR,
         {
             "drawing_id": str(drawing_id),
             "action": "confirmed_model_built",
             "model_id": str(model_id),
+            "version": record.version,
             "part_type": ir.model_request.part_type,
         },
     )
-    return ModelBuildResult(
-        model_id=str(model_id),
-        part_type=ir.model_request.part_type,
-        bounding_box_mm=bounding_box,
-        volume_mm3=volume,
-        step_url=f"/api/models/{model_id}/step",
-    )
+    return _build_result(record)
 
 
 @app.post("/api/models", response_model=ModelBuildResult, status_code=201)
 def create_model(request: BuildPartRequest) -> ModelBuildResult:
     model_id = uuid4()
     try:
-        bounding_box, volume = build_and_export(request, MODELS_DIR, model_id)
+        artifact = build_and_export(request, MODELS_DIR, model_id)
     except CADBuildError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
 
-    return ModelBuildResult(
-        model_id=str(model_id),
-        part_type=request.part_type,
-        bounding_box_mm=bounding_box,
-        volume_mm3=volume,
-        step_url=f"/api/models/{model_id}/step",
+    record = _register_model_or_cleanup(
+        MODELS_DIR,
+        model_id,
+        None,
+        None,
+        request,
+        artifact,
+        _validation_report(model_id, artifact.checks),
     )
+    return _build_result(record)
+
+
+@app.get("/api/drawings/{drawing_id}/models", response_model=List[ModelVersionRecord])
+def get_drawing_model_versions(drawing_id: UUID) -> List[ModelVersionRecord]:
+    if not (DRAWINGS_DIR / f"{drawing_id}.dxf").is_file():
+        raise HTTPException(status_code=404, detail="Drawing was not found.")
+    return list_drawing_models(MODELS_DIR, drawing_id)
+
+
+@app.get("/api/models/{model_id}", response_model=ModelVersionRecord)
+def get_model_version(model_id: UUID) -> ModelVersionRecord:
+    record = get_model(MODELS_DIR, model_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="Model version was not found.")
+    return record
+
+
+@app.get(
+    "/api/models/{model_id}/validation",
+    response_model=ModelValidationReport,
+)
+def get_model_validation(model_id: UUID) -> ModelValidationReport:
+    record = get_model(MODELS_DIR, model_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="Model validation was not found.")
+    return record.validation_report
 
 
 @app.get("/api/models/{model_id}/step")
@@ -243,4 +283,72 @@ def download_model_step(model_id: UUID) -> FileResponse:
         path=step_path,
         media_type="application/step",
         filename=f"{model_id}.step",
+    )
+
+
+@app.get("/api/models/{model_id}/stl")
+def download_model_stl(model_id: UUID) -> FileResponse:
+    stl_path = MODELS_DIR / f"{model_id}.stl"
+    if not stl_path.is_file():
+        raise HTTPException(status_code=404, detail="STL preview was not found.")
+    return FileResponse(
+        path=stl_path,
+        media_type="model/stl",
+        filename=f"{model_id}.stl",
+    )
+
+
+def _validation_report(model_id, checks) -> ModelValidationReport:
+    return ModelValidationReport(
+        model_id=str(model_id),
+        status="passed",
+        checks=checks,
+        limitations=[
+            "Geometry checks do not establish machining, material, tolerance, or safety suitability."
+        ],
+    )
+
+
+def _register_model_or_cleanup(
+    models_dir: Path,
+    model_id: UUID,
+    drawing_id: Optional[UUID],
+    source_sha256: Optional[str],
+    request: BuildPartRequest,
+    artifact: CADBuildArtifact,
+    validation_report: ModelValidationReport,
+) -> ModelVersionRecord:
+    try:
+        return register_model(
+            models_dir,
+            model_id,
+            drawing_id,
+            source_sha256,
+            request,
+            artifact.bounding_box_mm,
+            artifact.volume_mm3,
+            validation_report,
+        )
+    except Exception:
+        (models_dir / f"{model_id}.step").unlink(missing_ok=True)
+        (models_dir / f"{model_id}.stl").unlink(missing_ok=True)
+        raise
+
+
+def _build_result(record: ModelVersionRecord) -> ModelBuildResult:
+    model_id = record.model_id
+    return ModelBuildResult(
+        model_id=model_id,
+        part_type=record.part_type,
+        version=record.version,
+        source_drawing_id=record.source_drawing_id,
+        source_sha256=record.source_sha256,
+        bounding_box_mm=record.bounding_box_mm,
+        volume_mm3=record.volume_mm3,
+        validation_status=record.validation_report.status,
+        created_at=record.created_at,
+        detail_url=f"/api/models/{model_id}",
+        validation_url=f"/api/models/{model_id}/validation",
+        step_url=f"/api/models/{model_id}/step",
+        stl_url=f"/api/models/{model_id}/stl",
     )
