@@ -1,4 +1,6 @@
 import os
+import io
+import warnings
 from pathlib import Path
 from datetime import datetime, timezone
 from typing import Dict, List, Optional
@@ -8,6 +10,7 @@ import ezdxf
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
+from PIL import Image, UnidentifiedImageError
 
 from app.cad.service import CADBuildArtifact, CADBuildError, build_and_export
 from app.schemas.drawing import DrawingUploadResult
@@ -23,6 +26,7 @@ from app.schemas.recognition import (
     RecognitionResponse,
 )
 from app.services.drawing_ir_store import append_audit_event, load_ir, save_ir
+from app.services.drawing_precheck import DrawingPrecheck, precheck_drawing
 from app.services.dxf_service import parse_dxf
 from app.services.model_registry import get_model, list_drawing_models, register_model
 from app.services.recognition_service import (
@@ -33,6 +37,8 @@ from app.services.recognition_service import (
 
 
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
+MAX_IMAGE_PIXELS = 25_000_000
+IMAGE_SUFFIXES = {".png": ("png", "PNG"), ".jpg": ("jpeg", "JPEG"), ".jpeg": ("jpeg", "JPEG")}
 DATA_DIR = Path(os.getenv("DATA_DIR", Path(__file__).resolve().parents[1] / "data"))
 DRAWINGS_DIR = DATA_DIR / "drawings"
 MODELS_DIR = DATA_DIR / "models"
@@ -54,14 +60,41 @@ def health() -> Dict[str, str]:
 
 @app.post("/api/drawings", response_model=DrawingUploadResult)
 async def upload_drawing(file: UploadFile = File(...)) -> DrawingUploadResult:
-    if Path(file.filename or "").suffix.lower() != ".dxf":
-        raise HTTPException(status_code=415, detail="Only DXF files are supported in this MVP.")
+    suffix = Path(file.filename or "").suffix.lower()
+    if suffix != ".dxf" and suffix not in IMAGE_SUFFIXES:
+        raise HTTPException(status_code=415, detail="Only DXF, PNG and JPEG files are supported.")
 
     content = await file.read(MAX_UPLOAD_BYTES + 1)
     if len(content) > MAX_UPLOAD_BYTES:
-        raise HTTPException(status_code=413, detail="DXF file exceeds the 10 MB upload limit.")
+        raise HTTPException(status_code=413, detail="Drawing exceeds the 10 MB upload limit.")
     if not content:
-        raise HTTPException(status_code=422, detail="The uploaded DXF file is empty.")
+        raise HTTPException(status_code=422, detail="The uploaded drawing is empty.")
+
+    if suffix in IMAGE_SUFFIXES:
+        image_format, expected_format = IMAGE_SUFFIXES[suffix]
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", Image.DecompressionBombWarning)
+                with Image.open(io.BytesIO(content)) as image:
+                    if image.format != expected_format:
+                        raise ValueError("File content does not match its extension.")
+                    if image.width * image.height > MAX_IMAGE_PIXELS:
+                        raise ValueError("Image exceeds the 25 megapixel limit.")
+                    image.verify()
+        except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombWarning, Image.DecompressionBombError) as error:
+            raise HTTPException(status_code=422, detail=f"Invalid image: {error}") from error
+        drawing_id = uuid4()
+        DRAWINGS_DIR.mkdir(parents=True, exist_ok=True)
+        (DRAWINGS_DIR / f"{drawing_id}.{image_format}").write_bytes(content)
+        return DrawingUploadResult(
+            drawing_id=str(drawing_id),
+            filename=Path(file.filename or "drawing").name,
+            format=image_format,
+            entity_count=0,
+            entity_types={},
+            layers=[],
+            preview_url=f"/api/drawings/{drawing_id}/preview",
+        )
 
     drawing_id = uuid4()
     DRAWINGS_DIR.mkdir(parents=True, exist_ok=True)
@@ -89,9 +122,32 @@ async def upload_drawing(file: UploadFile = File(...)) -> DrawingUploadResult:
 @app.get("/api/drawings/{drawing_id}/preview")
 def get_drawing_preview(drawing_id: UUID) -> Response:
     svg_path = DRAWINGS_DIR / f"{drawing_id}.svg"
-    if not svg_path.is_file():
-        raise HTTPException(status_code=404, detail="Drawing preview was not found.")
-    return Response(content=svg_path.read_text(encoding="utf-8"), media_type="image/svg+xml")
+    if svg_path.is_file():
+        return Response(content=svg_path.read_text(encoding="utf-8"), media_type="image/svg+xml")
+    for extension, media_type in (("png", "image/png"), ("jpeg", "image/jpeg")):
+        image_path = DRAWINGS_DIR / f"{drawing_id}.{extension}"
+        if image_path.is_file():
+            return FileResponse(image_path, media_type=media_type)
+    raise HTTPException(status_code=404, detail="Drawing preview was not found.")
+
+
+def _drawing_source(drawing_id: UUID) -> Optional[Path]:
+    for extension in ("dxf", "png", "jpeg"):
+        path = DRAWINGS_DIR / f"{drawing_id}.{extension}"
+        if path.is_file():
+            return path
+    return None
+
+
+@app.get("/api/drawings/{drawing_id}/precheck", response_model=DrawingPrecheck)
+def get_drawing_precheck(drawing_id: UUID) -> DrawingPrecheck:
+    source_path = _drawing_source(drawing_id)
+    if source_path is None:
+        raise HTTPException(status_code=404, detail="Drawing was not found.")
+    try:
+        return precheck_drawing(source_path, str(drawing_id))
+    except (ezdxf.DXFError, OSError, UnicodeError, ValueError) as error:
+        raise HTTPException(status_code=422, detail=f"Unable to precheck drawing: {error}") from error
 
 
 @app.post(
@@ -99,12 +155,25 @@ def get_drawing_preview(drawing_id: UUID) -> Response:
     response_model=RecognitionResponse,
 )
 def recognize_uploaded_drawing(drawing_id: UUID) -> RecognitionResponse:
-    dxf_path = DRAWINGS_DIR / f"{drawing_id}.dxf"
-    if not dxf_path.is_file():
+    source_path = _drawing_source(drawing_id)
+    if source_path is None:
         raise HTTPException(status_code=404, detail="Drawing was not found.")
 
     try:
-        ir, ai_enabled = recognize_drawing(dxf_path, str(drawing_id))
+        if source_path.suffix == ".dxf":
+            ir, ai_enabled = recognize_drawing(source_path, str(drawing_id))
+        else:
+            ir = DrawingIR(
+                drawing_id=str(drawing_id),
+                source_sha256=sha256_file(source_path),
+                units="unknown",
+                warnings=[
+                    "Image dimensions and features are not extracted automatically. "
+                    "Check the original image, resolve conflicts and enter all model parameters in mm.",
+                    "Only the supported part shapes can be modeled; unsupported details must not be assumed.",
+                ],
+            )
+            ai_enabled = False
     except RecognitionError as error:
         raise HTTPException(status_code=502, detail=str(error)) from error
     except (ezdxf.DXFError, OSError, UnicodeError, ValueError) as error:
@@ -137,11 +206,11 @@ def confirm_drawing_ir(
     drawing_id: UUID,
     confirmation: ConfirmDrawingRequest,
 ) -> DrawingIR:
-    dxf_path = DRAWINGS_DIR / f"{drawing_id}.dxf"
+    source_path = _drawing_source(drawing_id)
     ir = load_ir(DRAWINGS_DIR, drawing_id)
-    if ir is None or not dxf_path.is_file():
+    if ir is None or source_path is None:
         raise HTTPException(status_code=404, detail="Recognized drawing was not found.")
-    if sha256_file(dxf_path) != ir.source_sha256:
+    if sha256_file(source_path) != ir.source_sha256:
         raise HTTPException(status_code=409, detail="Source drawing changed after recognition.")
 
     required_ids = {dimension.entity_handle for dimension in ir.dimensions}
@@ -187,16 +256,16 @@ def confirm_drawing_ir(
     status_code=201,
 )
 def build_confirmed_drawing(drawing_id: UUID) -> ModelBuildResult:
-    dxf_path = DRAWINGS_DIR / f"{drawing_id}.dxf"
+    source_path = _drawing_source(drawing_id)
     ir = load_ir(DRAWINGS_DIR, drawing_id)
-    if ir is None or not dxf_path.is_file():
+    if ir is None or source_path is None:
         raise HTTPException(status_code=404, detail="Recognized drawing was not found.")
     if ir.status != "confirmed" or ir.model_request is None:
         raise HTTPException(
             status_code=409,
             detail="Confirm the drawing IR and model parameters before building.",
         )
-    if sha256_file(dxf_path) != ir.source_sha256:
+    if sha256_file(source_path) != ir.source_sha256:
         raise HTTPException(status_code=409, detail="Source drawing changed after recognition.")
 
     model_id = uuid4()
@@ -250,7 +319,7 @@ def create_model(request: BuildPartRequest) -> ModelBuildResult:
 
 @app.get("/api/drawings/{drawing_id}/models", response_model=List[ModelVersionRecord])
 def get_drawing_model_versions(drawing_id: UUID) -> List[ModelVersionRecord]:
-    if not (DRAWINGS_DIR / f"{drawing_id}.dxf").is_file():
+    if _drawing_source(drawing_id) is None:
         raise HTTPException(status_code=404, detail="Drawing was not found.")
     return list_drawing_models(MODELS_DIR, drawing_id)
 

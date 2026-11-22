@@ -50,7 +50,7 @@ From `backend` with the virtual environment activated:
 python -m pytest
 ```
 
-The API accepts DXF files up to 10 MB. Uploads are stored under `backend/data/drawings` during local runs. The MVP does not yet include DWG conversion or authentication. Recognition can run without an AI provider and will then leave the drawing for manual review.
+The API accepts DXF, PNG, and JPEG files up to 10 MB; images are limited to 25 megapixels. Uploads are stored under `backend/data/drawings` during local runs. The MVP does not yet include DWG conversion or authentication. Recognition can run without an AI provider and will then leave the drawing for manual review.
 
 ## Parameterized CAD build API
 
@@ -81,3 +81,7 @@ Generated models are checked for valid B-Rep topology, exactly one solid, positi
 These are geometric consistency checks, not machining, material, tolerance, or safety approval. Recognition candidates still require a human to check the original drawing and all model parameters. The implementation does not infer a production-ready model from arbitrary drawings.
 
 The web app shows the generated STL with orbit/zoom controls and provides STEP/STL downloads. Each build creates a new immutable version; drawing-linked versions keep the source drawing ID and SHA-256 so source changes can be detected.
+
+PNG/JPEG drawings can be previewed and linked to manually entered model parameters through the same review and confirmation workflow. Image dimensions, units, and views are **not** recognized automatically. The built-in flange represents a flat disc with through-holes, not a flange with a boss; unsupported features, conflicting dimensions, and missing measurements must be resolved separately. Example parameter templates are not extracted dimensions. STL is a triangle mesh suitable for import into tools such as 3ds Max; STEP retains the CAD solid.
+
+After upload, `GET /api/drawings/{id}/precheck` checks the source units, presence of model-space geometry and CAD dimension entities, dimension text overrides, and block references. For images it requests a DXF or manual measurements. Findings distinguish missing information from items requiring review and are shown in the web app. This is a preliminary check, not a completeness, view-matching, dimension-conflict, reconstruction-success, or machining-readiness guarantee. Manual confirmation remains required.

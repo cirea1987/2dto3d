@@ -4,6 +4,7 @@ import { computed, defineAsyncComponent, ref } from 'vue'
 interface DrawingResult {
   drawing_id: string
   filename: string
+  format: 'dxf' | 'png' | 'jpeg'
   entity_count: number
   entity_types: Record<string, number>
   layers: string[]
@@ -63,6 +64,18 @@ interface RecognitionResponse {
   ai_enabled: boolean
 }
 
+interface PrecheckResult {
+  units: string
+  status: 'needs_information' | 'needs_review'
+  issues: {
+    code: string
+    severity: 'required' | 'review'
+    message: string
+    entity_handles: string[]
+    entity_count: number | null
+  }[]
+}
+
 const apiBase = import.meta.env.VITE_API_BASE_URL ?? 'http://localhost:8000'
 const selectedFile = ref<File | null>(null)
 const result = ref<DrawingResult | null>(null)
@@ -78,6 +91,9 @@ const recognitionError = ref('')
 const isRecognizing = ref(false)
 const isConfirming = ref(false)
 const reviewAcknowledged = ref(false)
+const precheck = ref<PrecheckResult | null>(null)
+const precheckError = ref('')
+const isPrechecking = ref(false)
 const previewUrl = computed(() =>
   result.value ? `${apiBase}${result.value.preview_url}` : '',
 )
@@ -148,6 +164,29 @@ function selectFile(event: Event) {
   recognition.value = null
   recognitionError.value = ''
   modelResult.value = null
+  precheck.value = null
+  precheckError.value = ''
+  isPrechecking.value = false
+}
+
+async function loadPrecheck(drawingId: string) {
+  isPrechecking.value = true
+  precheck.value = null
+  precheckError.value = ''
+  try {
+    const response = await fetch(`${apiBase}/api/drawings/${drawingId}/precheck`)
+    const body = await response.json()
+    if (!response.ok) {
+      throw new Error(apiError(body.detail, `预检失败 (${response.status})`))
+    }
+    if (result.value?.drawing_id === drawingId) precheck.value = body as PrecheckResult
+  } catch (error) {
+    if (result.value?.drawing_id === drawingId) {
+      precheckError.value = error instanceof Error ? error.message : '预检失败。'
+    }
+  } finally {
+    if (result.value?.drawing_id === drawingId) isPrechecking.value = false
+  }
 }
 
 async function uploadDrawing() {
@@ -156,6 +195,8 @@ async function uploadDrawing() {
   isUploading.value = true
   errorMessage.value = ''
   result.value = null
+  precheck.value = null
+  precheckError.value = ''
 
   try {
     const formData = new FormData()
@@ -171,6 +212,7 @@ async function uploadDrawing() {
     result.value = body as DrawingResult
     recognition.value = null
     recognitionError.value = ''
+    await loadPrecheck(body.drawing_id)
   } catch (error) {
     errorMessage.value = error instanceof Error ? error.message : 'Upload failed.'
   } finally {
@@ -202,6 +244,11 @@ async function recognizeDrawing() {
     if (candidate) {
       selectedPart.value = candidate.part_type
       buildParameters.value = JSON.stringify(candidate, null, 2)
+    } else if (result.value.format !== 'dxf') {
+      buildParameters.value = JSON.stringify({
+        part_type: selectedPart.value,
+        parameters: {},
+      }, null, 2)
     } else {
       updateParameterTemplate()
     }
@@ -223,6 +270,19 @@ function readModelParameters(): unknown {
     throw new Error('参数 JSON 的 part_type 必须与所选零件类型一致。')
   }
   return payload
+}
+
+function apiError(detail: unknown, fallback: string): string {
+  if (typeof detail === 'string') return detail
+  if (Array.isArray(detail)) {
+    return detail.map((item) => {
+      if (typeof item === 'object' && item !== null && 'msg' in item && typeof item.msg === 'string') {
+        return item.msg
+      }
+      return fallback
+    }).join('; ')
+  }
+  return fallback
 }
 
 async function confirmDrawingReview() {
@@ -253,7 +313,7 @@ async function confirmDrawingReview() {
     )
     const body = await response.json()
     if (!response.ok) {
-      throw new Error(body.detail ?? `Confirmation failed (${response.status})`)
+      throw new Error(apiError(body.detail, `Confirmation failed (${response.status})`))
     }
     recognition.value.ir = body as DrawingIR
   } catch (error) {
@@ -272,6 +332,9 @@ async function buildModel() {
 
   try {
     let response: Response
+    if (result.value && !recognition.value) {
+      throw new Error('请先准备图纸审核并确认建模参数。')
+    }
     if (recognition.value) {
       if (recognition.value.ir.status !== 'confirmed' || !result.value) {
         throw new Error('请先确认图纸识别结果和建模参数。')
@@ -304,26 +367,51 @@ async function buildModel() {
   <main class="app-shell">
     <header class="page-header">
       <div>
-        <p class="eyebrow">DXF · PARSE · PREVIEW</p>
+        <p class="eyebrow">DRAWING · REVIEW · MODEL</p>
         <h1>机械图纸转换工作台</h1>
-        <p class="subtitle">上传 DXF，查看实体统计与二维矢量预览。</p>
+        <p class="subtitle">上传 DXF 或图片，审核图纸并生成三维模型。</p>
       </div>
-      <span class="status-badge">MVP · DXF</span>
+      <span class="status-badge">MVP · DXF / 图片</span>
     </header>
 
     <section class="upload-card">
       <div class="upload-copy">
         <h2>导入图纸</h2>
-        <p>当前版本仅支持不超过 10 MB 的 DXF 文件。</p>
+        <p>支持不超过 10 MB 的 DXF、PNG 和 JPEG；图片尺寸需人工填写。</p>
       </div>
       <div class="upload-controls">
-        <input type="file" accept=".dxf" @change="selectFile" />
+        <input type="file" accept=".dxf,.png,.jpg,.jpeg" @change="selectFile" />
         <button :disabled="!selectedFile || isUploading" @click="uploadDrawing">
           {{ isUploading ? '解析中…' : '上传并解析' }}
         </button>
       </div>
       <p v-if="selectedFile" class="selected-file">{{ selectedFile.name }}</p>
       <p v-if="errorMessage" class="error-message" role="alert">{{ errorMessage }}</p>
+    </section>
+
+    <section v-if="result" class="recognition-card">
+      <p class="eyebrow">DRAWING PRECHECK</p>
+      <h2>图纸预检</h2>
+      <p v-if="isPrechecking" class="empty-note">正在检查图纸…</p>
+      <div v-else-if="precheckError">
+        <p class="error-message" role="alert">{{ precheckError }}</p>
+        <button @click="loadPrecheck(result.drawing_id)">重试预检</button>
+      </div>
+      <div v-else-if="precheck">
+        <p class="precheck-summary">
+          {{ precheck.status === 'needs_information' ? '需要补充信息' : '需要人工核对' }}
+          · 声明单位：{{ precheck.units }}
+        </p>
+        <ul class="review-list">
+          <li v-for="issue in precheck.issues" :key="issue.code">
+            <strong>{{ issue.severity === 'required' ? '需补充' : '需核对' }}：</strong>{{ issue.message }}
+            <span v-if="issue.entity_handles.length">
+              （实体 {{ issue.entity_handles.join(', ') }}<template v-if="issue.entity_count && issue.entity_count > issue.entity_handles.length"> 等共 {{ issue.entity_count }} 个</template>）
+            </span>
+          </li>
+        </ul>
+        <p class="precheck-note">预检不判断能否完整重建或用于加工；继续建模前仍需人工核对。</p>
+      </div>
     </section>
 
     <section v-if="result" class="recognition-card">
@@ -334,7 +422,7 @@ async function buildModel() {
           <p>尺寸候选必须经人工核对；未知单位、缺失尺寸和模型参数不能自动视为已确认。</p>
         </div>
         <button :disabled="isRecognizing" @click="recognizeDrawing">
-          {{ isRecognizing ? '提取与识别中…' : '提取尺寸并识别' }}
+          {{ isRecognizing ? '准备中…' : result.format === 'dxf' ? '提取尺寸并识别' : '准备图片人工审核' }}
         </button>
       </div>
       <p v-if="recognitionError" class="error-message" role="alert">{{ recognitionError }}</p>
@@ -342,7 +430,7 @@ async function buildModel() {
         <div class="review-meta">
           <span>单位：<strong>{{ recognition.ir.units }}</strong></span>
           <span>IR 状态：<strong>{{ recognition.ir.status === 'confirmed' ? '已确认' : '待审核' }}</strong></span>
-          <span>AI：<strong>{{ recognition.ai_enabled ? '已配置' : '未配置（仅规则提取）' }}</strong></span>
+          <span>AI：<strong>{{ recognition.ai_enabled ? '已配置' : result.format === 'dxf' ? '未配置（仅规则提取）' : '图片未自动识别' }}</strong></span>
           <span v-if="recognition.ir.part_type_candidate">
             零件候选：<strong>{{ recognition.ir.part_type_candidate }}</strong>
           </span>
@@ -369,7 +457,7 @@ async function buildModel() {
             </tbody>
           </table>
         </div>
-        <p v-else class="empty-note">没有提取到 DIMENSION 标注；请根据原图人工补齐参数。</p>
+        <p v-else class="empty-note">未自动提取尺寸；请根据原图人工补齐参数。</p>
         <ul v-if="recognition.ir.missing_dimensions.length" class="review-list">
           <li v-for="item in recognition.ir.missing_dimensions" :key="item">待补充：{{ item }}</li>
         </ul>
@@ -388,7 +476,8 @@ async function buildModel() {
         <div>
           <p class="eyebrow">PARAMETRIC CAD</p>
           <h2>参数化建模</h2>
-          <p>使用明确的 mm 尺寸生成并校验 STEP，不会从图纸推断尺寸。</p>
+          <p>使用明确的 mm 尺寸生成并校验 STEP；切换零件时显示的模板只是示例，必须核对。</p>
+          <p v-if="result && result.format !== 'dxf'">图片不会自动解析；当前法兰模型不支持凸台、倒角或其他未列出的细节。</p>
         </div>
         <label class="part-selector">
           <span>零件类型</span>
@@ -423,7 +512,7 @@ async function buildModel() {
         </button>
         <button
           v-else
-          :disabled="isBuilding"
+          :disabled="isBuilding || Boolean(result && !recognition)"
           @click="buildModel"
         >
           {{ isBuilding ? '建模与校验中…' : recognition ? '按已确认图纸生成 STEP' : '生成 STEP' }}
@@ -450,14 +539,14 @@ async function buildModel() {
             <p class="eyebrow">2D PREVIEW</p>
             <h2>{{ result.filename }}</h2>
           </div>
-          <span class="count-pill">{{ result.entity_count }} 个实体</span>
+          <span v-if="result.format === 'dxf'" class="count-pill">{{ result.entity_count }} 个实体</span>
         </div>
         <div class="drawing-canvas">
-          <img :src="previewUrl" alt="DXF 矢量预览" />
+          <img :src="previewUrl" alt="图纸预览" />
         </div>
       </div>
 
-      <div class="panel details-panel">
+      <div v-if="result.format === 'dxf'" class="panel details-panel">
         <p class="eyebrow">PARSE RESULT</p>
         <h2>解析摘要</h2>
         <div class="stat-row">
@@ -486,7 +575,7 @@ async function buildModel() {
     </section>
 
     <section v-else class="empty-state">
-      <div class="empty-icon">DXF</div>
+      <div class="empty-icon">图纸</div>
       <h2>等待图纸</h2>
       <p>解析结果和矢量预览将在这里显示。</p>
     </section>
