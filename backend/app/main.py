@@ -16,6 +16,7 @@ from app.cad.service import CADBuildArtifact, CADBuildError, build_and_export
 from app.schemas.drawing import DrawingUploadResult
 from app.schemas.model import (
     BuildPartRequest,
+    FeatureBuildRequest,
     ModelBuildResult,
     ModelValidationReport,
     ModelVersionRecord,
@@ -274,7 +275,7 @@ def build_confirmed_drawing(drawing_id: UUID) -> ModelBuildResult:
     except CADBuildError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
 
-    validation_report = _validation_report(model_id, artifact.checks)
+    validation_report = _validation_report(model_id, artifact.checks, ir.model_request)
     record = _register_model_or_cleanup(
         MODELS_DIR,
         model_id,
@@ -312,7 +313,7 @@ def create_model(request: BuildPartRequest) -> ModelBuildResult:
         None,
         request,
         artifact,
-        _validation_report(model_id, artifact.checks),
+        _validation_report(model_id, artifact.checks, request),
     )
     return _build_result(record)
 
@@ -367,14 +368,21 @@ def download_model_stl(model_id: UUID) -> FileResponse:
     )
 
 
-def _validation_report(model_id, checks) -> ModelValidationReport:
+def _validation_report(model_id, checks, request) -> ModelValidationReport:
+    limitations = [
+        "Geometry checks do not establish machining, material, tolerance, or safety suitability.",
+        "Geometry checks do not compare the model to the source drawing.",
+    ]
+    if isinstance(request, FeatureBuildRequest):
+        limitations.append(
+            "Feature combinations are not independently checked against analytical dimensions, "
+            "volume, or hole positions; review every feature and the source drawing."
+        )
     return ModelValidationReport(
         model_id=str(model_id),
         status="passed",
         checks=checks,
-        limitations=[
-            "Geometry checks do not establish machining, material, tolerance, or safety suitability."
-        ],
+        limitations=limitations,
     )
 
 

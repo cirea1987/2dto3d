@@ -8,6 +8,7 @@ from uuid import UUID
 from app.schemas.model import (
     BuildPartRequest,
     FlangeBuildRequest,
+    FeatureBuildRequest,
     ModelValidationReport,
     ModelVersionRecord,
     PlateBuildRequest,
@@ -136,6 +137,7 @@ def _record_from_row(row: sqlite3.Row) -> ModelVersionRecord:
         "flange": FlangeBuildRequest,
         "stepped_shaft": SteppedShaftBuildRequest,
         "plate": PlateBuildRequest,
+        "features": FeatureBuildRequest,
     }
     return ModelVersionRecord(
         model_id=row["model_id"],

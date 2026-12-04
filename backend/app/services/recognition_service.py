@@ -8,17 +8,21 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 import ezdxf
+from ezdxf.lldxf.encoding import decode_dxf_unicode
 from pydantic import ValidationError
 
 from app.schemas.recognition import (
     DimensionEvidence,
+    ConcentricCircleCandidate,
     DrawingIR,
+    ProfileCandidate,
     RecognitionCandidate,
 )
 
 
 MAX_SUMMARY_ENTITIES = 500
 MAX_DRAWING_DIMENSIONS = 2000
+MAX_PROFILE_CANDIDATES = 100
 
 
 class RecognitionError(Exception):
@@ -30,6 +34,8 @@ def recognize_drawing(path: Path, drawing_id: str) -> Tuple[DrawingIR, bool]:
     units = _unit_name(document.header.get("$INSUNITS", 0))
     entity_summary = []
     dimensions: List[DimensionEvidence] = []
+    profiles: List[ProfileCandidate] = []
+    profiles_truncated = False
     entity_counts: Dict[str, int] = {}
     warnings = []
 
@@ -57,11 +63,21 @@ def recognize_drawing(path: Path, drawing_id: str) -> Tuple[DrawingIR, bool]:
                 DimensionEvidence(
                     entity_handle=entity.dxf.handle,
                     text=text,
+                    rendered_text=_rendered_dimension_text(document, entity),
+                    dimension_type=entity.dimtype,
                     value=measured_value,
-                    unit=units,
+                    unit="degree" if entity.dimtype in (2, 5) else units,
                     source_type="cad_dimension",
                 )
             )
+
+        if units == "mm":
+            profile = _profile_candidate(entity)
+            if profile is not None:
+                if len(profiles) < MAX_PROFILE_CANDIDATES:
+                    profiles.append(profile)
+                else:
+                    profiles_truncated = True
 
         if len(entity_summary) < MAX_SUMMARY_ENTITIES:
             entity_summary.append(_summarize_entity(entity))
@@ -77,9 +93,14 @@ def recognize_drawing(path: Path, drawing_id: str) -> Tuple[DrawingIR, bool]:
         )
     if units == "unknown":
         warnings.append("Drawing units are unknown; confirm units before building a model.")
+    if profiles_truncated:
+        warnings.append(f"Only the first {MAX_PROFILE_CANDIDATES} profile candidates are shown.")
     if not dimensions:
         warnings.append("No DXF DIMENSION entities were found.")
 
+    concentric_circles, concentric_truncated = _concentric_candidates(profiles)
+    if concentric_truncated:
+        warnings.append("Only the first 100 concentric circle candidates are shown.")
     candidate, ai_enabled = _request_ai_candidate(
         {
             "units": units,
@@ -100,6 +121,8 @@ def recognize_drawing(path: Path, drawing_id: str) -> Tuple[DrawingIR, bool]:
                 source_sha256=sha256_file(path),
                 units=units,
                 dimensions=dimensions,
+                profiles=profiles,
+                concentric_circles=concentric_circles,
                 warnings=_unique(warnings),
             ),
             ai_enabled,
@@ -113,11 +136,100 @@ def recognize_drawing(path: Path, drawing_id: str) -> Tuple[DrawingIR, bool]:
             part_type_candidate=candidate.part_type_candidate,
             model_request=candidate.model_request,
             dimensions=dimensions,
+            profiles=profiles,
+            concentric_circles=concentric_circles,
             missing_dimensions=candidate.missing_dimensions,
             warnings=_unique(warnings + candidate.warnings),
         ),
         ai_enabled,
     )
+
+
+def _concentric_candidates(profiles: List[ProfileCandidate]):
+    circles = [profile for profile in profiles if profile.kind == "circle"]
+    candidates = []
+    for index, first in enumerate(circles):
+        for second in circles[index + 1:]:
+            if first.center_mm is None or second.center_mm is None:
+                continue
+            if first.diameter_mm is None or second.diameter_mm is None:
+                continue
+            if math.dist(first.center_mm, second.center_mm) > 1e-5:
+                continue
+            if abs(first.diameter_mm - second.diameter_mm) <= 1e-5:
+                continue
+            outer, inner = sorted((first, second), key=lambda circle: circle.diameter_mm, reverse=True)
+            if len(candidates) >= 100:
+                return candidates, True
+            candidates.append(
+                ConcentricCircleCandidate(
+                    outer_handle=outer.entity_handle,
+                    inner_handle=inner.entity_handle,
+                    center_mm=outer.center_mm,
+                    outer_diameter_mm=outer.diameter_mm,
+                    inner_diameter_mm=inner.diameter_mm,
+                )
+            )
+    return candidates, False
+
+
+def _profile_candidate(entity) -> Optional[ProfileCandidate]:
+    if entity.dxftype() not in {"CIRCLE", "LWPOLYLINE"}:
+        return None
+    extrusion = entity.dxf.get("extrusion", (0, 0, 1))
+    if any(not math.isfinite(a) or abs(a - b) > 1e-9 for a, b in zip(extrusion, (0, 0, 1))):
+        return None
+    if entity.dxftype() == "CIRCLE":
+        center = entity.dxf.center
+        radius = float(entity.dxf.radius)
+        if (
+            not all(math.isfinite(v) for v in (center.x, center.y, center.z, radius))
+            or abs(center.z) > 1e-9
+            or not 0 < radius <= 5000
+        ):
+            return None
+        return ProfileCandidate(
+            entity_handle=entity.dxf.handle,
+            layer=entity.dxf.layer,
+            kind="circle",
+            center_mm=(center.x, center.y),
+            diameter_mm=2 * radius,
+        )
+    elevation = entity.dxf.get("elevation", 0)
+    if not entity.closed or not math.isfinite(elevation) or abs(elevation) > 1e-9:
+        return None
+    points = list(entity.get_points("xyseb"))
+    if len(points) > 3 and points[0][:2] == points[-1][:2]:
+        points.pop()
+    if not 3 <= len(points) <= 1000 or any(
+        not all(math.isfinite(v) for v in point) or any(abs(v) > 1e-9 for v in point[2:])
+        for point in points
+    ) or abs(entity.dxf.get("const_width", 0)) > 1e-9:
+        return None
+    origin_x, origin_y = points[0][:2]
+    outline = [(point[0] - origin_x, point[1] - origin_y) for point in points]
+    if any(abs(coordinate) > 10000 for point in outline for coordinate in point):
+        return None
+    return ProfileCandidate(
+        entity_handle=entity.dxf.handle,
+        layer=entity.dxf.layer,
+        kind="polygon",
+        center_mm=(origin_x, origin_y),
+        outline_mm=outline,
+    )
+
+
+def _rendered_dimension_text(document, entity) -> Optional[str]:
+    block_name = entity.dxf.get("geometry", "")
+    block = document.blocks.get(block_name) if block_name else None
+    if block is None:
+        return None
+    texts = [
+        decode_dxf_unicode(item.plain_text())
+        for item in block
+        if item.dxftype() in ("TEXT", "MTEXT")
+    ]
+    return "\n".join(texts) if texts else None
 
 
 def _request_ai_candidate(summary: dict) -> Tuple[Optional[RecognitionCandidate], bool]:

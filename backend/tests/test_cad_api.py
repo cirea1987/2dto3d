@@ -11,6 +11,58 @@ from app.main import app
 client = TestClient(app)
 
 
+def test_combined_features_export_and_persist_without_claiming_analytical_checks(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import app.main as main
+
+    monkeypatch.setattr(main, "MODELS_DIR", tmp_path)
+    payload = {
+        "part_type": "features",
+        "parameters": {"features": [
+            {"kind": "cylinder", "operation": "add", "origin_mm": [0, 0, 0], "axis": "x", "diameter_mm": 20, "length_mm": 30},
+            {"kind": "box", "operation": "add", "origin_mm": [5, -5, 0], "size_mm": [10, 10, 20]},
+            {"kind": "cylinder", "operation": "cut", "origin_mm": [0, 0, 0], "axis": "x", "diameter_mm": 8, "length_mm": 30},
+        ]},
+    }
+    response = client.post("/api/models", json=payload)
+    assert response.status_code == 201, response.text
+    result = response.json()
+    assert result["bounding_box_mm"] == pytest.approx((30, 20, 30))
+    assert client.get(result["detail_url"]).json()["build_request"] == payload
+    report = client.get(result["validation_url"]).json()
+    assert "parameter_dimensions_and_volume" not in {check["check_id"] for check in report["checks"]}
+    assert any("not independently checked" in limitation for limitation in report["limitations"])
+    assert client.get(result["step_url"]).content.startswith(b"ISO-10303-21;")
+    assert len(client.get(result["stl_url"]).content) > 84
+
+
+@pytest.mark.parametrize(
+    "features",
+    [
+        [{"kind": "cylinder", "operation": "cut", "origin_mm": [0, 0, 0], "axis": "x", "diameter_mm": 2, "length_mm": 10}],
+        [{"kind": "cylinder", "operation": "add", "origin_mm": [0, 0, 0], "axis": "q", "diameter_mm": 2, "length_mm": 10}],
+        [
+            {"kind": "box", "operation": "add", "origin_mm": [0, 0, 0], "size_mm": [10, 10, 10]},
+            {"kind": "cylinder", "operation": "cut", "origin_mm": [50, 50, 0], "axis": "z", "diameter_mm": 2, "length_mm": 10},
+        ],
+        [
+            {"kind": "box", "operation": "add", "origin_mm": [0, 0, 0], "size_mm": [10, 10, 10]},
+            {"kind": "box", "operation": "add", "origin_mm": [50, 50, 0], "size_mm": [2, 2, 2]},
+        ],
+    ],
+)
+def test_combined_features_reject_invalid_or_ineffective_operations(
+    features, tmp_path: Path, monkeypatch
+) -> None:
+    import app.main as main
+
+    monkeypatch.setattr(main, "MODELS_DIR", tmp_path)
+    response = client.post("/api/models", json={"part_type": "features", "parameters": {"features": features}})
+    assert response.status_code == 422, response.text
+    assert not list(tmp_path.glob("*.step"))
+
+
 @pytest.mark.parametrize(
     ("payload", "expected_part_type", "expected_dimensions", "expected_volume"),
     [

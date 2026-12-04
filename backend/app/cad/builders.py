@@ -4,6 +4,8 @@ import cadquery as cq
 
 from app.schemas.model import (
     FlangeBuildRequest,
+    FeatureBuildRequest,
+    CylinderFeature,
     PlateBuildRequest,
     SteppedShaftBuildRequest,
 )
@@ -16,7 +18,38 @@ def build_shape(request):
         return _build_stepped_shaft(request)
     if isinstance(request, PlateBuildRequest):
         return _build_plate(request)
+    if isinstance(request, FeatureBuildRequest):
+        return _build_features(request)
     raise ValueError("Unsupported part type.")
+
+
+def _build_features(request: FeatureBuildRequest):
+    directions = {"x": (1, 0, 0), "y": (0, 1, 0), "z": (0, 0, 1)}
+    shape = None
+    for index, feature in enumerate(request.parameters.features, start=1):
+        origin = cq.Vector(*feature.origin_mm)
+        if isinstance(feature, CylinderFeature):
+            tool = cq.Solid.makeCylinder(
+                feature.diameter_mm / 2,
+                feature.length_mm,
+                origin,
+                cq.Vector(*directions[feature.axis]),
+            )
+        else:
+            tool = cq.Solid.makeBox(*feature.size_mm, pnt=origin)
+        if shape is None:
+            shape = tool
+            continue
+        previous_volume = shape.Volume()
+        shape = shape.fuse(tool) if feature.operation == "add" else shape.cut(tool)
+        volume = shape.Volume()
+        tolerance = max(1e-8, previous_volume * 1e-10)
+        changed = volume - previous_volume
+        if (feature.operation == "add" and changed <= tolerance) or (
+            feature.operation == "cut" and changed >= -tolerance
+        ):
+            raise ValueError(f"Feature {index} did not change the solid volume.")
+    return shape
 
 
 def _build_flange(request: FlangeBuildRequest):

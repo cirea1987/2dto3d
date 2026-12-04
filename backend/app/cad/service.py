@@ -9,7 +9,7 @@ import cadquery as cq
 
 from app.cad.builders import build_shape
 from app.cad.validation import expected_geometry, through_holes_match_parameters
-from app.schemas.model import BuildPartRequest, ValidationCheck
+from app.schemas.model import BuildPartRequest, FeatureBuildRequest, ValidationCheck
 
 
 class CADBuildError(Exception):
@@ -51,49 +51,53 @@ def build_and_export(
     ]
 
     try:
-        shape = build_shape(request)
+        try:
+            shape = build_shape(request)
+        except ValueError as error:
+            raise CADBuildError(str(error)) from error
         bounding_box, volume = validate_shape(shape)
-        expected_box, expected_volume = expected_geometry(request)
-        parameter_tolerance = max(1e-5, max(expected_box) * 1e-6)
-        volume_tolerance = max(1e-5, expected_volume * 1e-6)
-        if any(
-            abs(actual - expected) > parameter_tolerance
-            for actual, expected in zip(bounding_box, expected_box)
-        ):
-            raise CADBuildError(
-                "Generated model dimensions do not match the confirmed parameters."
+        if not isinstance(request, FeatureBuildRequest):
+            expected_box, expected_volume = expected_geometry(request)
+            parameter_tolerance = max(1e-5, max(expected_box) * 1e-6)
+            volume_tolerance = max(1e-5, expected_volume * 1e-6)
+            if any(
+                abs(actual - expected) > parameter_tolerance
+                for actual, expected in zip(bounding_box, expected_box)
+            ):
+                raise CADBuildError(
+                    "Generated model dimensions do not match the confirmed parameters."
+                )
+            if abs(volume - expected_volume) > volume_tolerance:
+                raise CADBuildError(
+                    "Generated model volume does not match the confirmed parameters."
+                )
+            checks.append(
+                ValidationCheck(
+                    check_id="parameter_dimensions_and_volume",
+                    passed=True,
+                    details=(
+                        "Generated bounding box and analytical volume match the "
+                        f"parameters within {parameter_tolerance:g} mm and "
+                        f"{volume_tolerance:g} mm³."
+                    ),
+                )
             )
-        if abs(volume - expected_volume) > volume_tolerance:
-            raise CADBuildError(
-                "Generated model volume does not match the confirmed parameters."
+            holes_match, hole_details = through_holes_match_parameters(
+                shape,
+                request,
+                parameter_tolerance,
             )
-        checks.append(
-            ValidationCheck(
-                check_id="parameter_dimensions_and_volume",
-                passed=True,
-                details=(
-                    "Generated bounding box and analytical volume match the "
-                    f"parameters within {parameter_tolerance:g} mm and "
-                    f"{volume_tolerance:g} mm³."
-                ),
+            if not holes_match:
+                raise CADBuildError(
+                    f"Generated through-hole geometry does not match the parameters: {hole_details}"
+                )
+            checks.append(
+                ValidationCheck(
+                    check_id="through_hole_positions",
+                    passed=True,
+                    details=hole_details,
+                )
             )
-        )
-        holes_match, hole_details = through_holes_match_parameters(
-            shape,
-            request,
-            parameter_tolerance,
-        )
-        if not holes_match:
-            raise CADBuildError(
-                f"Generated through-hole geometry does not match the parameters: {hole_details}"
-            )
-        checks.append(
-            ValidationCheck(
-                check_id="through_hole_positions",
-                passed=True,
-                details=hole_details,
-            )
-        )
 
         cq.exporters.export(shape, str(temporary_step_path), exportType="STEP")
         if not temporary_step_path.is_file() or temporary_step_path.stat().st_size == 0:

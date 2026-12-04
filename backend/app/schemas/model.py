@@ -9,6 +9,7 @@ Dimension = confloat(gt=0, le=10000, allow_inf_nan=False)
 NonNegativeDimension = confloat(ge=0, le=10000, allow_inf_nan=False)
 Coordinate = confloat(ge=-10000, le=10000, allow_inf_nan=False)
 Point2D = Tuple[Coordinate, Coordinate]
+Point3D = Tuple[Coordinate, Coordinate, Coordinate]
 
 
 class StrictModel(BaseModel):
@@ -149,16 +150,48 @@ class PlateBuildRequest(StrictModel):
     parameters: PlateParameters
 
 
+class CylinderFeature(StrictModel):
+    kind: Literal["cylinder"]
+    operation: Literal["add", "cut"]
+    origin_mm: Point3D
+    axis: Literal["x", "y", "z"]
+    diameter_mm: Dimension
+    length_mm: Dimension
+
+
+class BoxFeature(StrictModel):
+    kind: Literal["box"]
+    operation: Literal["add", "cut"]
+    origin_mm: Point3D
+    size_mm: Tuple[Dimension, Dimension, Dimension]
+
+
+class FeatureParameters(StrictModel):
+    features: conlist(Union[CylinderFeature, BoxFeature], min_items=1, max_items=20)
+
+    @root_validator(skip_on_failure=True)
+    def require_initial_solid(cls, values):
+        if values["features"][0].operation != "add":
+            raise ValueError("The first feature must add material.")
+        return values
+
+
+class FeatureBuildRequest(StrictModel):
+    part_type: Literal["features"]
+    parameters: FeatureParameters
+
+
 BuildPartRequest = Union[
     FlangeBuildRequest,
     SteppedShaftBuildRequest,
     PlateBuildRequest,
+    FeatureBuildRequest,
 ]
 
 
 class ModelBuildResult(StrictModel):
     model_id: str
-    part_type: Literal["flange", "stepped_shaft", "plate"]
+    part_type: Literal["flange", "stepped_shaft", "plate", "features"]
     version: int
     source_drawing_id: Optional[str] = None
     source_sha256: Optional[str] = None
@@ -190,7 +223,7 @@ class ModelVersionRecord(StrictModel):
     version: int
     source_drawing_id: Optional[str] = None
     source_sha256: Optional[str] = None
-    part_type: Literal["flange", "stepped_shaft", "plate"]
+    part_type: Literal["flange", "stepped_shaft", "plate", "features"]
     build_request: BuildPartRequest
     created_at: datetime
     bounding_box_mm: Tuple[float, float, float]
